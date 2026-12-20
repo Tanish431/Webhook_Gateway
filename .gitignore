@@ -1,0 +1,5 @@
+bin/
+.env
+*.out
+*.test
+.freebuff

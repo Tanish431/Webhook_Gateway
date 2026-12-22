@@ -36,6 +36,28 @@ func compute(secret, ts string, body []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// HMACHex returns the lowercase hex HMAC-SHA256 of body with secret. It is the
+// scheme Razorpay and GitHub use for their webhook signatures.
+func HMACHex(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyHMACHex checks a hex HMAC-SHA256 signature (no timestamp) in constant
+// time. Some providers send it bare (Razorpay) and some prefixed with
+// "sha256=" (GitHub); callers strip any prefix before calling.
+func VerifyHMACHex(secret string, body []byte, sigHex string) error {
+	if sigHex == "" {
+		return fmt.Errorf("%w: missing signature", ErrInvalidSignature)
+	}
+	expected := HMACHex(secret, body)
+	if !hmac.Equal([]byte(strings.ToLower(sigHex)), []byte(expected)) {
+		return ErrInvalidSignature
+	}
+	return nil
+}
+
 // Verify checks header against body and returns the timestamp carried in the
 // header. Multiple v1 signatures are tolerated (secret rotation). When
 // tolerance > 0, the timestamp must be within tolerance of now.

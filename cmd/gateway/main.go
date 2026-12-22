@@ -41,14 +41,13 @@ func main() {
 	case "worker":
 		runErr = runWorker(ctx, cfg, log)
 	case "notifier":
-		runErr = runStub(ctx, cfg, log, "notifier", "phase 4 (breaker, caps, alert outbox)")
-
+		runErr = runNotifier(ctx, cfg, log)
 	case "seed":
 		runErr = runSeed(ctx, cfg, log)
 	case "sink":
 		runErr = runSink(ctx, cfg, log)
 	case "admin":
-		runAdmin(os.Args[2:])
+		runErr = runAdmin(ctx, cfg, log, os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:

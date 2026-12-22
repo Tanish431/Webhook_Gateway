@@ -38,6 +38,10 @@ func For(providerName, signingSecret string) (Adapter, error) {
 	switch providerName {
 	case "stripe":
 		return NewStripe(signingSecret, defaultStripeTolerance), nil
+	case "razorpay":
+		return NewRazorpay(signingSecret), nil
+	case "github":
+		return NewGitHub(signingSecret), nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
 	}

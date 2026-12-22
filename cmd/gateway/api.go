@@ -7,14 +7,17 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Tanish431/webhook-gateway/internal/adminapi"
 	"github.com/Tanish431/webhook-gateway/internal/config"
 	"github.com/Tanish431/webhook-gateway/internal/ingest"
 	"github.com/Tanish431/webhook-gateway/internal/lock"
+	"github.com/Tanish431/webhook-gateway/internal/metrics"
 	"github.com/Tanish431/webhook-gateway/internal/store"
+	"github.com/Tanish431/webhook-gateway/internal/web"
 )
 
-// runAPI serves the ingest HTTP API: health checks plus
-// POST /webhooks/{route}.
+// runAPI serves the ingest HTTP API, the admin API, the embedded dashboard
+// and /metrics.
 func runAPI(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	pool, err := store.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -29,9 +32,12 @@ func runAPI(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	defer rdb.Close()
 
 	st := store.New(pool)
+	reg := metrics.NewRegistry()
+
+	ingestHandler := &ingest.Handler{Store: st, Log: log, Metrics: reg}
 
 	mux := http.NewServeMux()
-	mux.Handle("POST /webhooks/{route}", &ingest.Handler{Store: st, Log: log})
+	mux.Handle("POST /webhooks/{route}", ingestHandler)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
@@ -50,6 +56,13 @@ func runAPI(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ready\n"))
 	})
+	mux.Handle("GET /metrics", metricsHandler(reg, st))
+
+	admin := &adminapi.Handler{Store: st, Ingest: ingestHandler, Log: log, Demo: true}
+	admin.Register(mux)
+
+	// Dashboard at / with assets under /static/.
+	mux.Handle("/", web.Handler())
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

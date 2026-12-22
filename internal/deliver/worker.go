@@ -1,6 +1,7 @@
 // Package deliver implements delivery workers: pop a ready key, acquire its
 // lock (receiving a fencing token), deliver that key's events one at a time
-// while a heartbeat renews the lock, record the result.
+// while a heartbeat renews the lock, record the result, and feed the outcome
+// into the retry/parking/DLQ lifecycle and the destination circuit breaker.
 package deliver
 
 import (
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	"github.com/Tanish431/webhook-gateway/internal/lock"
+	"github.com/Tanish431/webhook-gateway/internal/metrics"
+	"github.com/Tanish431/webhook-gateway/internal/retry"
 	"github.com/Tanish431/webhook-gateway/internal/signing"
 	"github.com/Tanish431/webhook-gateway/internal/store"
 )
@@ -32,10 +35,6 @@ const (
 	HeaderSignature    = "X-Webhook-Signature"
 )
 
-// failureRetryDelay is a phase 2 placeholder. Phase 3 replaces it with
-// exponential backoff with jitter, parking and the destination failure policy.
-const failureRetryDelay = time.Second
-
 // Worker delivers events for one ordering key at a time.
 type Worker struct {
 	Store        *store.Store
@@ -46,6 +45,12 @@ type Worker struct {
 	PollInterval time.Duration
 	Log          *slog.Logger
 	Now          func() time.Time
+	// Rand returns a value in [0,1) for retry jitter; nil uses math/rand.
+	Rand func() float64
+	// Breaker controls the per-destination circuit breaker.
+	Breaker store.BreakerConfig
+	// Metrics, when set, receives worker counters and histograms.
+	Metrics *metrics.Registry
 }
 
 // NewWorkerID returns a unique owner id for this worker process (hostname,
@@ -110,6 +115,19 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	destID, key := ready.DestinationID, ready.OrderingKey
+	popTime := time.Now()
+
+	dest, err := w.Store.DestinationByID(ctx, destID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			w.log().Warn("worker: destination not found, dropping ready key", "destination_id", destID, "ordering_key", key)
+			return true, nil
+		}
+		return true, err
+	}
+	if dest.Paused {
+		return true, nil
+	}
 
 	// The floor read from Postgres keeps fencing tokens monotonic even if
 	// Redis lost its cached counters.
@@ -130,6 +148,10 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		// the key on a later sweep if it still has due work.
 		return true, nil
 	}
+	if w.Metrics != nil {
+		w.Metrics.Histogram("gw_worker_lock_wait_ms", "Time from popping a ready key to acquiring its lock.",
+			metrics.DefaultLatencyBuckets).Observe(float64(time.Since(popTime).Milliseconds()))
+	}
 
 	defer func() {
 		relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -142,6 +164,25 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		}
 	}()
 
+	// Concurrency cap: limit how many keys a destination can have in flight
+	// across all workers.
+	slotMember := owner + ":" + strconv.FormatInt(token, 10)
+	slotOK, err := w.Locks.AcquireSlot(ctx, destID, slotMember, dest.ConcurrencyCap, w.lockTTL())
+	if err != nil {
+		return true, err
+	}
+	if !slotOK {
+		w.log().Debug("worker: destination at concurrency cap", "destination_id", destID, "ordering_key", key, "cap", dest.ConcurrencyCap)
+		return true, nil
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := w.Locks.ReleaseSlot(relCtx, destID, slotMember); err != nil {
+			w.log().Warn("worker: release concurrency slot failed", "destination_id", destID, "error", err)
+		}
+	}()
+
 	if err := w.Store.ReserveFencingToken(ctx, destID, key, token); err != nil {
 		if errors.Is(err, store.ErrKeyBlocked) || errors.Is(err, store.ErrStaleFencingToken) {
 			w.log().Info("worker: key not claimable", "destination_id", destID, "ordering_key", key, "token", token, "error", err)
@@ -150,9 +191,18 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		return true, err
 	}
 
-	lease := w.lockTTL()
+	probeLease := w.lockTTL() + time.Duration(dest.TimeoutMs)*time.Millisecond + 5*time.Second
 	for {
-		ev, found, err := w.Store.ClaimEventForKey(ctx, destID, key, token, lease)
+		decision, err := w.Store.BreakerAllow(ctx, destID, probeLease)
+		if err != nil {
+			return true, err
+		}
+		if decision == store.BreakerDeny {
+			w.log().Debug("worker: breaker does not allow delivery", "destination_id", destID, "ordering_key", key)
+			return true, nil
+		}
+
+		ev, found, err := w.Store.ClaimEventForKey(ctx, destID, key, token, w.lockTTL())
 		if err != nil {
 			if errors.Is(err, store.ErrKeyBlocked) || errors.Is(err, store.ErrStaleFencingToken) {
 				w.log().Info("worker: key no longer owned at claim", "destination_id", destID, "ordering_key", key, "token", token, "error", err)
@@ -161,10 +211,15 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 			return true, err
 		}
 		if !found {
+			if decision == store.BreakerProbe {
+				if err := w.Store.BreakerAbortProbe(ctx, destID); err != nil {
+					w.log().Warn("worker: abort probe failed", "destination_id", destID, "error", err)
+				}
+			}
 			return true, nil
 		}
 
-		outcome, err := w.deliverEvent(ctx, destID, key, owner, token, ev)
+		outcome, err := w.deliverEvent(ctx, dest, key, owner, token, slotMember, ev)
 		if err != nil {
 			return true, err
 		}
@@ -179,25 +234,11 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	}
 }
 
-func (w *Worker) deliverEvent(ctx context.Context, destID int64, orderingKey, owner string, token int64, ev store.Event) (attemptOutcome, error) {
+func (w *Worker) deliverEvent(ctx context.Context, dest store.Destination, orderingKey, owner string, token int64, slotMember string, ev store.Event) (attemptOutcome, error) {
 	recordCtx, cancelRecord := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelRecord()
 
-	dest, err := w.Store.DestinationByID(ctx, ev.DestinationID)
-	if err != nil {
-		now := w.now()
-		markErr := w.Store.MarkAttemptFailed(recordCtx, ev.ID, ev.AttemptCount, token,
-			now, now, 0, 0, "destination not found", now.Add(failureRetryDelay))
-		if errors.Is(markErr, store.ErrStaleFencingToken) {
-			w.logLostLock(ev, token)
-			return outcomeLost, nil
-		}
-		if markErr != nil {
-			return outcomeLost, markErr
-		}
-		return outcomeFailed, fmt.Errorf("event %d: destination %d: %w", ev.ID, ev.DestinationID, err)
-	}
-
+	destID := dest.ID
 	lease := w.lockTTL()
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	defer cancelAttempt()
@@ -241,6 +282,10 @@ func (w *Worker) deliverEvent(ctx context.Context, destID int64, orderingKey, ow
 					}
 					w.log().Warn("heartbeat: extend lease failed", "event_id", ev.EventID, "error", err)
 				}
+				// Keep the destination concurrency slot alive too.
+				slotCtx, cancelSlot := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = w.Locks.RenewSlot(slotCtx, destID, slotMember, lease)
+				cancelSlot()
 			}
 		}
 	}()
@@ -254,6 +299,7 @@ func (w *Worker) deliverEvent(ctx context.Context, destID int64, orderingKey, ow
 	if lost.Load() {
 		w.log().Warn("delivery abandoned: lock or lease lost during attempt",
 			"event_id", ev.EventID, "ordering_key", ev.OrderingKey, "token", token)
+		w.countAttempt("lost")
 		return outcomeLost, nil
 	}
 
@@ -263,10 +309,17 @@ func (w *Worker) deliverEvent(ctx context.Context, destID int64, orderingKey, ow
 			started, ended, res.status, latencyMS)
 		if errors.Is(err, store.ErrStaleFencingToken) {
 			w.logLostLock(ev, token)
+			w.countAttempt("lost")
 			return outcomeLost, nil
 		}
 		if err != nil {
 			return outcomeLost, err
+		}
+		w.recordBreaker(recordCtx, dest, true, "")
+		w.countAttempt("delivered")
+		if w.Metrics != nil {
+			w.Metrics.Histogram("gw_worker_delivery_latency_ms", "Per-attempt delivery latency in milliseconds.",
+				metrics.DefaultLatencyBuckets).Observe(float64(latencyMS))
 		}
 		w.log().Info("event delivered",
 			"event_id", ev.EventID,
@@ -283,15 +336,49 @@ func (w *Worker) deliverEvent(ctx context.Context, destID int64, orderingKey, ow
 	if errMsg == "" {
 		errMsg = fmt.Sprintf("destination returned HTTP %d", res.status)
 	}
-	retryAt := ended.Add(failureRetryDelay)
-	err = w.Store.MarkAttemptFailed(recordCtx, ev.ID, ev.AttemptCount, token,
-		started, ended, res.status, latencyMS, errMsg, retryAt)
+
+	nextDelay := retry.Delay(ev.AttemptCount, dest.BaseDelay, dest.MaxDelay, func() float64 { return w.rnd() })
+	if res.hasRetryAfter {
+		nextDelay = res.retryAfter
+		if dest.MaxDelay > 0 && nextDelay > dest.MaxDelay {
+			nextDelay = dest.MaxDelay
+		}
+	}
+	f := store.AttemptFailure{
+		EventID:       ev.ID,
+		AttemptNumber: ev.AttemptCount,
+		AttemptsUsed:  ev.AttemptCount - ev.RetryBase,
+		FencingToken:  token,
+		StartedAt:     started,
+		EndedAt:       ended,
+		HTTPStatus:    res.status,
+		LatencyMS:     latencyMS,
+		ErrMsg:        errMsg,
+		NextRetryAt:   ended.Add(nextDelay),
+		MaxAttempts:   dest.MaxAttempts,
+		FailurePolicy: dest.FailurePolicy,
+	}
+	if dest.FailurePolicy == "park_then_dlq" {
+		pd := ended.Add(dest.ParkTimeout)
+		f.ParkDeadline = &pd
+	}
+	outcome, err := w.Store.RecordAttemptFailure(recordCtx, f)
 	if errors.Is(err, store.ErrStaleFencingToken) {
 		w.logLostLock(ev, token)
+		w.countAttempt("lost")
 		return outcomeLost, nil
 	}
 	if err != nil {
 		return outcomeLost, err
+	}
+	tr := w.recordBreaker(recordCtx, dest, false, errMsg)
+	w.countAttempt("failed")
+	if w.Metrics != nil {
+		w.Metrics.Histogram("gw_worker_delivery_latency_ms", "Per-attempt delivery latency in milliseconds.",
+			metrics.DefaultLatencyBuckets).Observe(float64(latencyMS))
+		if outcome.State == "retry_wait" {
+			w.Metrics.Counter("gw_worker_retries_total", "Failed attempts rescheduled for retry.").Inc()
+		}
 	}
 	w.log().Warn("delivery attempt failed",
 		"event_id", ev.EventID,
@@ -300,9 +387,37 @@ func (w *Worker) deliverEvent(ctx context.Context, destID int64, orderingKey, ow
 		"fencing_token", token,
 		"status", res.status,
 		"error", errMsg,
-		"retry_at", retryAt,
+		"event_state", outcome.State,
+		"retry_at", outcome.RetryAt,
+		"park_deadline", outcome.ParkDeadline,
+		"breaker_state", tr.State,
+		"breaker_recovered", tr.Recovered,
 	)
 	return outcomeFailed, nil
+}
+
+func (w *Worker) recordBreaker(ctx context.Context, dest store.Destination, success bool, errMsg string) store.BreakerTransition {
+	tr, err := w.Store.BreakerRecord(ctx, dest.ID, success, w.Breaker, errMsg)
+	if err != nil {
+		w.log().Warn("worker: breaker record failed", "destination_id", dest.ID, "error", err)
+		return store.BreakerTransition{}
+	}
+	if tr.Opened {
+		w.log().Warn("breaker opened", "destination_id", dest.ID, "affected_keys", tr.AffectedKeys)
+	}
+	if tr.Recovered {
+		w.log().Info("breaker closed", "destination_id", dest.ID, "released_keys", tr.ReleasedKeys)
+	}
+	return tr
+}
+
+func (w *Worker) countAttempt(result string) {
+	if w.Metrics != nil {
+		w.Metrics.Counter("gw_worker_attempts_total", "Delivery attempts by result.", "result").Inc(result)
+	}
+	if result == "lost" && w.Metrics != nil {
+		w.Metrics.Counter("gw_worker_lock_lost_total", "Delivery results discarded because the lock or lease was lost.").Inc()
+	}
 }
 
 func (w *Worker) logLostLock(ev store.Event, token int64) {
@@ -311,15 +426,16 @@ func (w *Worker) logLostLock(ev store.Event, token int64) {
 }
 
 type attemptResult struct {
-	success bool
-	status  int
-	errMsg  string
+	success       bool
+	status        int
+	errMsg        string
+	retryAfter    time.Duration
+	hasRetryAfter bool
 }
 
 // attempt performs one HTTP POST to the destination. The body is the original
 // provider payload; the gateway re-signs it with the destination's gateway
-// signing secret and a fresh timestamp (the provider's signature is never
-// forwarded, because its timestamp would be stale on late retries).
+// signing secret and a fresh timestamp.
 func (w *Worker) attempt(ctx context.Context, dest store.Destination, ev store.Event, token int64) attemptResult {
 	timeout := time.Duration(dest.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
@@ -350,7 +466,14 @@ func (w *Worker) attempt(ctx context.Context, dest store.Destination, ev store.E
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return attemptResult{success: true, status: resp.StatusCode}
 	}
-	return attemptResult{status: resp.StatusCode}
+	res := attemptResult{status: resp.StatusCode}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if d := retry.ParseRetryAfter(resp.Header.Get("Retry-After"), w.now()); d > 0 {
+			res.retryAfter = d
+			res.hasRetryAfter = true
+		}
+	}
+	return res
 }
 
 func (w *Worker) lockTTL() time.Duration {
@@ -383,6 +506,13 @@ func (w *Worker) now() time.Time {
 		return w.Now()
 	}
 	return time.Now()
+}
+
+func (w *Worker) rnd() float64 {
+	if w.Rand != nil {
+		return w.Rand()
+	}
+	return retry.Rand()
 }
 
 func (w *Worker) log() *slog.Logger {

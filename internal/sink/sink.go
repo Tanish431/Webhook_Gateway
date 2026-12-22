@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tanish431/webhook-gateway/internal/deliver"
@@ -40,14 +41,47 @@ type Sink struct {
 	Delay time.Duration
 	// Status overrides the response status (0 means 200).
 	Status int
+	// RetryAfter, when set, is sent as the Retry-After header.
+	RetryAfter string
 
+	cfgMu   sync.RWMutex
 	mu      sync.Mutex
+	active  atomic.Int64
+	maxAct  atomic.Int64
 	records []Record
 }
 
 func New(gatewaySecret string) *Sink {
 	return &Sink{GatewaySecret: gatewaySecret}
 }
+
+// SetStatus changes the response status safely while the sink is serving.
+func (s *Sink) SetStatus(code int) {
+	s.cfgMu.Lock()
+	s.Status = code
+	s.cfgMu.Unlock()
+}
+
+// SetDelay changes the artificial latency safely.
+func (s *Sink) SetDelay(d time.Duration) {
+	s.cfgMu.Lock()
+	s.Delay = d
+	s.cfgMu.Unlock()
+}
+
+func (s *Sink) config() (status int, delay time.Duration, retryAfter string) {
+	s.cfgMu.RLock()
+	status, delay, retryAfter = s.Status, s.Delay, s.RetryAfter
+	s.cfgMu.RUnlock()
+	if status == 0 {
+		status = http.StatusOK
+	}
+	return status, delay, retryAfter
+}
+
+// MaxConcurrent returns the highest number of deliveries that were in flight
+// at the same time.
+func (s *Sink) MaxConcurrent() int64 { return s.maxAct.Load() }
 
 func (s *Sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
@@ -56,6 +90,14 @@ func (s *Sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	received := time.Now()
+	cur := s.active.Add(1)
+	for {
+		max := s.maxAct.Load()
+		if cur <= max || s.maxAct.CompareAndSwap(max, cur) {
+			break
+		}
+	}
+	defer s.active.Add(-1)
 
 	rec := Record{
 		EventID:     r.Header.Get(deliver.HeaderEventID),
@@ -67,10 +109,7 @@ func (s *Sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.FencingToken, _ = strconv.ParseInt(r.Header.Get(deliver.HeaderFencingToken), 10, 64)
 
-	status := s.Status
-	if status == 0 {
-		status = http.StatusOK
-	}
+	status, delay, retryAfter := s.config()
 	rec.SignatureValid = true
 	if s.GatewaySecret != "" {
 		if _, err := signing.Verify(s.GatewaySecret, r.Header.Get(deliver.HeaderSignature), body, signatureTolerance, received); err != nil {
@@ -79,11 +118,11 @@ func (s *Sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.Delay > 0 {
+	if delay > 0 {
 		select {
 		case <-r.Context().Done():
 			status = http.StatusRequestTimeout
-		case <-time.After(s.Delay):
+		case <-time.After(delay):
 		}
 	}
 
@@ -93,6 +132,9 @@ func (s *Sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.records = append(s.records, rec)
 	s.mu.Unlock()
 
+	if retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
+	}
 	w.WriteHeader(status)
 }
 

@@ -35,7 +35,7 @@ const (
 	testRedisDB         = 15
 )
 
-func setup(t *testing.T) (*pgxpool.Pool, *store.Store) {
+func setup(t testing.TB) (*pgxpool.Pool, *store.Store) {
 	t.Helper()
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
@@ -58,7 +58,7 @@ func setup(t *testing.T) (*pgxpool.Pool, *store.Store) {
 
 // setupRedis connects to the test Redis logical DB and flushes it so lock and
 // ready-set state from an earlier run cannot leak in. Skips if unreachable.
-func setupRedis(t *testing.T) *redis.Client {
+func setupRedis(t testing.TB) *redis.Client {
 	t.Helper()
 	addr := os.Getenv("TEST_REDIS_ADDR")
 	if addr == "" {
@@ -101,7 +101,7 @@ func postStripe(t *testing.T, baseURL, route, body, secret string) (int, string)
 	return resp.StatusCode, string(respBody)
 }
 
-func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
+func waitFor(t testing.TB, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -336,8 +336,8 @@ func TestFailedAttemptIsRecordedAndRescheduled(t *testing.T) {
 	).Scan(&state, &attemptCount, &nextAttemptAt, &lastError); err != nil {
 		t.Fatalf("query event: %v", err)
 	}
-	if state != "pending" {
-		t.Errorf("state = %q, want pending (phase 1 placeholder before phase 3 retry policy)", state)
+	if state != "retry_wait" {
+		t.Errorf("state = %q, want retry_wait (backoff scheduled after the first failure)", state)
 	}
 	if attemptCount != 1 {
 		t.Errorf("attempt_count = %d, want 1", attemptCount)

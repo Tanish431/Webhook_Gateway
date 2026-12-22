@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Webhook Gateway</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">&#9670;</span>
+      <div>
+        <h1>Webhook Gateway</h1>
+        <p class="sub">Events, retries, parks, DLQ and circuit breakers</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <label class="toggle"><input type="checkbox" id="autoRefresh" checked> Auto refresh</label>
+      <span id="lastUpdated" class="muted">loading...</span>
+      <button id="refreshBtn" class="btn">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card demo">
+      <h2>Send demo webhook</h2>
+      <p class="muted small">Creates a signed Stripe event and sends it through the ingest API. The sink is the destination URL.</p>
+      <form id="demoForm" class="row">
+        <label>Customer key <input id="demoKey" value="cus_demo" required></label>
+        <label>Event type
+          <select id="demoType">
+            <option>payment_intent.succeeded</option>
+            <option>payment_intent.payment_failed</option>
+            <option>invoice.paid</option>
+            <option>charge.refunded</option>
+          </select>
+        </label>
+        <label>Count <input id="demoCount" type="number" min="1" max="20" value="1"></label>
+        <button class="btn primary" type="submit">Send event</button>
+        <span id="demoStatus" class="muted small"></span>
+      </form>
+    </section>
+
+    <section id="stats" class="stats"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Destinations</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>ID</th><th>Name</th><th>URL</th><th>Policy</th><th>Attempts</th><th>Cap</th><th>Breaker</th><th>Queue</th><th>Delivered</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="destBody"><tr><td colspan="10" class="muted">Loading...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid2">
+      <div class="card">
+        <div class="card-head">
+          <h2>Parked keys</h2>
+          <span class="muted small">Blocked by a parked event. Release to retry now.</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Destination</th><th>Ordering key</th><th>Parked</th><th>Pending</th><th>Token</th><th></th></tr></thead>
+            <tbody id="keyBody"><tr><td colspan="6" class="muted">Loading...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Alert outbox</h2>
+          <span class="muted small">Written in the same transaction as park/DLQ/breaker changes.</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Type</th><th>Scope</th><th>Message</th><th>Sent</th><th>Attempts</th></tr></thead>
+            <tbody id="alertBody"><tr><td colspan="5" class="muted">Loading...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Events</h2>
+        <div class="row">
+          <label>State
+            <select id="filterState">
+              <option value="">All</option>
+              <option>pending</option>
+              <option>in_flight</option>
+              <option>retry_wait</option>
+              <option>parked</option>
+              <option>dead_letter</option>
+              <option>delivered</option>
+            </select>
+          </label>
+          <label>Key <input id="filterKey" placeholder="cus_..."></label>
+          <button id="filterBtn" class="btn">Apply</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>ID</th><th>Event</th><th>Type</th><th>Key</th><th>State</th><th>Attempts</th><th>Next / Park deadline</th><th>Last error</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="eventBody"><tr><td colspan="9" class="muted">Loading...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
